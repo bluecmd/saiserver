@@ -14,6 +14,7 @@ extern "C" {
 #include <optional>
 #include <set>
 #include <sstream>
+#include <tuple>
 #include <vector>
 
 namespace tui_rpc {
@@ -166,12 +167,14 @@ Ops ops(const std::string& k) {
     OPS("acl_entry", SAI_API_ACL, sai_acl_api_t, acl_entry)
     OPS("acl_group", SAI_API_ACL, sai_acl_api_t, acl_table_group)
     OPS("acl_group_member", SAI_API_ACL, sai_acl_api_t, acl_table_group_member)
+    OPS("tam_report", SAI_API_TAM, sai_tam_api_t, tam_report)
+    OPS("tam_int", SAI_API_TAM, sai_tam_api_t, tam_int)
 #undef OPS
     if (k == "switch") { auto p = api<sai_switch_api_t>(SAI_API_SWITCH); o.get = p->get_switch_attribute; return o; }
     invalid("unsupported kind: " + k);
 }
 void kindcheck(const std::string& k) {
-    static const std::set<std::string> kinds = {"switch", "bridge", "port", "vlan", "bridge_port", "vlan_member", "virtual_router", "router_interface", "next_hop", "neighbor", "route", "acl_table", "acl_entry", "acl_group", "acl_group_member", "mirror_session", "fdb"};
+    static const std::set<std::string> kinds = {"switch", "bridge", "port", "vlan", "bridge_port", "vlan_member", "virtual_router", "router_interface", "next_hop", "neighbor", "route", "acl_table", "acl_entry", "acl_group", "acl_group_member", "mirror_session", "fdb", "tam_report", "tam_int"};
     if (!kinds.count(k)) invalid("unsupported kind: " + k);
 }
 sai_status_t rawget(const std::string& kind, const Key& k, sai_attribute_t* a) {
@@ -224,7 +227,70 @@ std::vector<sai_object_id_t> parse_oidlist(const std::string& s) {
     } while (true);
     return ids;
 }
-enum Type { BOOL, U8, U16, U32, OID, NULL_OID, MAC, IP, IPV4, STAGE, LEARNING, TAGGING, ROUTE_ACTION, ACL_ACTION, MATCH4, MATCH6, MATCH_MAC, L4_PORT, PROTOCOL, INT };
+enum Type { BOOL, U8, U16, U32, OID, NULL_OID, MAC, IP, IPV4, STAGE, LEARNING, TAGGING, ROUTE_ACTION, ACL_ACTION, MATCH4, MATCH6, MATCH_MAC, L4_PORT, PROTOCOL, INT,
+            TAM_REPORT_TYPE, TAM_INT_TYPE, TAM_INT_PRESENCE, TAM_INT_ACTION };
+// Broadcom's private SAI_TAM_INT_ATTR_EXTENSIONS_REPORT_ID (vendor
+// experimental/saitamextensions.h): a TAM_REPORT OID that its IFA2 TAM INT
+// create requires in addition to the public SAI_TAM_INT_ATTR_REPORT_ID.
+constexpr sai_attr_id_t TAM_INT_EXTENSIONS_REPORT_ID = 0x20000000;
+struct Symbol { const char* name; int32_t value; };
+const std::vector<Symbol>& symbols(Type t) {
+    static const std::vector<Symbol> none;
+    static const std::vector<Symbol> report = {
+        {"sflow", SAI_TAM_REPORT_TYPE_SFLOW}, {"ipfix", SAI_TAM_REPORT_TYPE_IPFIX}, {"proto", SAI_TAM_REPORT_TYPE_PROTO},
+        {"thrift", SAI_TAM_REPORT_TYPE_THRIFT}, {"json", SAI_TAM_REPORT_TYPE_JSON}, {"p4_extn", SAI_TAM_REPORT_TYPE_P4_EXTN},
+        {"histogram", SAI_TAM_REPORT_TYPE_HISTOGRAM}, {"vendor_extn", SAI_TAM_REPORT_TYPE_VENDOR_EXTN},
+        {"genetlink", SAI_TAM_REPORT_TYPE_GENETLINK}};
+    static const std::vector<Symbol> type = {
+        {"ioam", SAI_TAM_INT_TYPE_IOAM}, {"ifa1", SAI_TAM_INT_TYPE_IFA1}, {"ifa2", SAI_TAM_INT_TYPE_IFA2},
+        {"p4_int_1", SAI_TAM_INT_TYPE_P4_INT_1}, {"p4_int_2", SAI_TAM_INT_TYPE_P4_INT_2},
+        {"direct_export", SAI_TAM_INT_TYPE_DIRECT_EXPORT}, {"ifa1_tailstamp", SAI_TAM_INT_TYPE_IFA1_TAILSTAMP}};
+    static const std::vector<Symbol> presence = {
+        {"undefined", SAI_TAM_INT_PRESENCE_TYPE_UNDEFINED}, {"pb", SAI_TAM_INT_PRESENCE_TYPE_PB},
+        {"l3_protocol", SAI_TAM_INT_PRESENCE_TYPE_L3_PROTOCOL}, {"dscp", SAI_TAM_INT_PRESENCE_TYPE_DSCP},
+        {"eth_type", SAI_TAM_INT_PRESENCE_TYPE_ETH_TYPE}};
+    return t == TAM_REPORT_TYPE ? report : t == TAM_INT_TYPE ? type : t == TAM_INT_PRESENCE ? presence : none;
+}
+int32_t symbol(Type t, const std::string& s) {
+    std::string names;
+    for (const auto& sym : symbols(t)) { if (s == sym.name) return sym.value; names += (names.empty() ? "" : "/") + std::string(sym.name); }
+    invalid("expected " + names + ": " + s);
+}
+// Unnamed values are observations, reported as numbers rather than refused.
+std::string symbolname(Type t, int32_t v) {
+    for (const auto& sym : symbols(t)) if (sym.value == v) return sym.name;
+    return std::to_string(v);
+}
+// ACL table bind points and action types: comma-separated create-only lists.
+const std::vector<Symbol> bind_points = {{"port", SAI_ACL_BIND_POINT_TYPE_PORT}, {"switch", SAI_ACL_BIND_POINT_TYPE_SWITCH}};
+const std::vector<Symbol> action_types = {{"packet_action", SAI_ACL_ACTION_TYPE_PACKET_ACTION}, {"tam_int", SAI_ACL_ACTION_TYPE_TAM_INT_OBJECT}};
+std::vector<int32_t> symbollist(const std::vector<Symbol>& table, const std::string& s, const std::string& what) {
+    std::vector<int32_t> out; size_t start = 0;
+    while (true) {
+        auto end = s.find(',', start); auto item = s.substr(start, end == std::string::npos ? end : end - start);
+        auto it = std::find_if(table.begin(), table.end(), [&](const Symbol& sym) { return item == sym.name; });
+        if (it == table.end()) invalid("unknown " + what + ": " + item);
+        if (std::find(out.begin(), out.end(), it->value) != out.end()) invalid("duplicate " + what + ": " + item);
+        out.push_back(it->value);
+        if (end == std::string::npos) return out;
+        start = end + 1;
+    }
+}
+std::string symbollisttext(const std::vector<Symbol>& table, const std::vector<int32_t>& v) {
+    std::string s;
+    for (auto n : v) {
+        auto it = std::find_if(table.begin(), table.end(), [&](const Symbol& sym) { return n == sym.value; });
+        if (!s.empty()) s += ',';
+        s += it == table.end() ? std::to_string(n) : it->name;
+    }
+    return s;
+}
+// Getters this bounded API cannot rely on: the TAM objects and the ACL TAM
+// action. Unless the current mutation wrote the field, any getter failure is
+// reported as unavailable.<name>, never as a value.
+bool optional_read(const std::string& kind, const std::string& name) {
+    return kind == "tam_report" || kind == "tam_int" || (kind == "acl_entry" && name == "tam_int");
+}
 struct Field { const char* name; sai_attr_id_t id; Type type; bool writable; bool required; };
 std::vector<Field> fields(const std::string& k) {
 #define F(N, ID, T, W, R) {N, ID, T, W, R}
@@ -246,9 +312,20 @@ std::vector<Field> fields(const std::string& k) {
     if (k == "neighbor") return {F("mac", SAI_NEIGHBOR_ENTRY_ATTR_DST_MAC_ADDRESS, MAC, true, true)};
     if (k == "route") return {F("next_hop", SAI_ROUTE_ENTRY_ATTR_NEXT_HOP_ID, NULL_OID, true, true), F("action", SAI_ROUTE_ENTRY_ATTR_PACKET_ACTION, ROUTE_ACTION, true, false)};
     if (k == "acl_table") return {F("stage", SAI_ACL_TABLE_ATTR_ACL_STAGE, STAGE, false, true), F("src_mac_enabled", SAI_ACL_TABLE_ATTR_FIELD_SRC_MAC, BOOL, false, false), F("l4_dst_port_enabled", SAI_ACL_TABLE_ATTR_FIELD_L4_DST_PORT, BOOL, false, false)};
-    if (k == "acl_entry") return {F("table", SAI_ACL_ENTRY_ATTR_TABLE_ID, OID, false, true), F("priority", SAI_ACL_ENTRY_ATTR_PRIORITY, U32, true, true), F("enable", SAI_ACL_ENTRY_ATTR_ADMIN_STATE, BOOL, true, false), F("action", SAI_ACL_ENTRY_ATTR_ACTION_PACKET_ACTION, ACL_ACTION, true, true)};
+    if (k == "acl_entry") return {F("table", SAI_ACL_ENTRY_ATTR_TABLE_ID, OID, false, true), F("priority", SAI_ACL_ENTRY_ATTR_PRIORITY, U32, true, true), F("enable", SAI_ACL_ENTRY_ATTR_ADMIN_STATE, BOOL, true, false), F("action", SAI_ACL_ENTRY_ATTR_ACTION_PACKET_ACTION, ACL_ACTION, true, false), F("tam_int", SAI_ACL_ENTRY_ATTR_ACTION_TAM_INT_OBJECT, TAM_INT_ACTION, true, false)};
     if (k == "acl_group") return {F("stage", SAI_ACL_TABLE_GROUP_ATTR_ACL_STAGE, STAGE, false, true)};
     if (k == "acl_group_member") return {F("group", SAI_ACL_TABLE_GROUP_MEMBER_ATTR_ACL_TABLE_GROUP_ID, OID, false, true), F("table", SAI_ACL_TABLE_GROUP_MEMBER_ATTR_ACL_TABLE_ID, OID, false, true), F("priority", SAI_ACL_TABLE_GROUP_MEMBER_ATTR_PRIORITY, U32, false, true)};
+    // No TAM field is required here: the SAI's mandatory-attribute refusal is
+    // the observation, so omitted fields are neither defaulted nor pre-rejected.
+    if (k == "tam_report") return {F("type", SAI_TAM_REPORT_ATTR_TYPE, TAM_REPORT_TYPE, false, false)};
+    if (k == "tam_int") return {
+        F("type", SAI_TAM_INT_ATTR_TYPE, TAM_INT_TYPE, false, false),
+        F("device_id", SAI_TAM_INT_ATTR_DEVICE_ID, U32, false, false),
+        F("int_presence_type", SAI_TAM_INT_ATTR_INT_PRESENCE_TYPE, TAM_INT_PRESENCE, false, false),
+        F("int_presence_l3_protocol", SAI_TAM_INT_ATTR_INT_PRESENCE_L3_PROTOCOL, U8, false, false),
+        F("inline", SAI_TAM_INT_ATTR_INLINE, BOOL, false, false),
+        F("report", SAI_TAM_INT_ATTR_REPORT_ID, OID, false, false),
+        F("extensions_report", TAM_INT_EXTENSIONS_REPORT_ID, OID, false, false)};
     if (k == "fdb") return {F("bridge_port", SAI_FDB_ENTRY_ATTR_BRIDGE_PORT_ID, OID, false, false), F("type", SAI_FDB_ENTRY_ATTR_TYPE, INT, false, false)};
     if (k == "switch") return {F("default_vlan", SAI_SWITCH_ATTR_DEFAULT_VLAN_ID, OID, false, false), F("default_virtual_router", SAI_SWITCH_ATTR_DEFAULT_VIRTUAL_ROUTER_ID, OID, false, false), F("default_bridge", SAI_SWITCH_ATTR_DEFAULT_1Q_BRIDGE_ID, OID, false, false), F("src_mac", SAI_SWITCH_ATTR_SRC_MAC_ADDRESS, MAC, false, false)};
     return {};
@@ -291,6 +368,8 @@ sai_attribute_t encode(const Field& f, const std::string& s) {
         a.value.aclfield.enable = true; a.value.aclfield.data.u16 = number(s, 65535);
         a.value.aclfield.mask.u16 = 65535; break;
     case PROTOCOL: a.value.aclfield.enable = true; a.value.aclfield.data.u8 = number(s, 255); a.value.aclfield.mask.u8 = 255; break;
+    case TAM_REPORT_TYPE: case TAM_INT_TYPE: case TAM_INT_PRESENCE: a.value.s32 = symbol(f.type, s); break;
+    case TAM_INT_ACTION: a.value.aclaction.enable = true; a.value.aclaction.parameter.oid = oid(s); break;
     default: invalid("read-only attribute: " + std::string(f.name));
     }
     return a;
@@ -332,6 +411,8 @@ std::string decode(const Field& f, const sai_attribute_t& a) {
     case PROTOCOL:
         if (a.value.aclfield.mask.u8 != 255) fail(SAI_STATUS_NOT_SUPPORTED, "existing ACL protocol uses non-exact mask; outside bounded u8 protocol match");
         return std::to_string(a.value.aclfield.data.u8);
+    case TAM_REPORT_TYPE: case TAM_INT_TYPE: case TAM_INT_PRESENCE: return symbolname(f.type, a.value.s32);
+    case TAM_INT_ACTION: return a.value.aclaction.enable ? hex(a.value.aclaction.parameter.oid) : "disabled";
     }
     // Additional enum values on existing objects are observations, not writable symbols.
     return std::to_string(a.value.s32);
@@ -430,10 +511,10 @@ sai_tui::Object observe(uint64_t sw, const std::string& kind, const Key& k, cons
             // Some SDKs implement port binding writes but not their getters; those
             // stay unavailable even after a write (the client reports the mismatch).
             const bool port_binding = kind == "port" && (name == "ingress_acl" || name == "egress_acl" || name == "drop_tagged" || name == "drop_untagged");
-            if (!unsupported || (!port_binding && (!f.writable || written.count(name)))) throw;
+            if (optional_read(kind, name) ? written.count(name) != 0 : !unsupported || (!port_binding && (!f.writable || written.count(name)))) throw;
             if (!unavailable) first_unavailable = e;
             ++unavailable;
-            out.attributes["unavailable." + name] = "SAI getter unsupported, status " + std::to_string(e.status);
+            out.attributes["unavailable." + name] = std::string(unsupported ? "SAI getter unsupported" : "SAI getter failed") + ", status " + std::to_string(e.status);
             continue;
         }
         // A readable but unsupported value (e.g. an IPv6 session) is an error.
@@ -469,6 +550,18 @@ sai_tui::Object observe(uint64_t sw, const std::string& kind, const Key& k, cons
         auto f = tablefamily(k); out.attributes["family"] = f.v4 && !f.v6 ? "ipv4" : f.v6 && !f.v4 ? "ipv6" : f.mac_only() ? "mac" : "mixed-or-unspecified";
         out.attributes["src_enabled"] = boolean(f.src); out.attributes["dst_enabled"] = boolean(f.dst); out.attributes["protocol_enabled"] = boolean(f.protocol);
         out.attributes["src_mac_enabled"] = boolean(f.mac); out.attributes["l4_dst_port_enabled"] = boolean(f.l4);
+        if (f.v4 && !f.v6 && !f.src && !f.dst && f.protocol && !f.mac && !f.l4) out.attributes["family"] = "ip_protocol";
+        // Written lists must read back; otherwise a failing getter is reported, not guessed.
+        const std::tuple<const char*, sai_attr_id_t, const std::vector<Symbol>*> lists[] = {
+            {"bind_point", SAI_ACL_TABLE_ATTR_ACL_BIND_POINT_TYPE_LIST, &bind_points},
+            {"actions", SAI_ACL_TABLE_ATTR_ACL_ACTION_TYPE_LIST, &action_types}};
+        for (const auto& l : lists) {
+            try { out.attributes[std::get<0>(l)] = symbollisttext(*std::get<2>(l), getlist<int32_t>(kind, k, std::get<1>(l), &sai_attribute_value_t::s32list, "list")); }
+            catch (const sai_tui::RpcError& e) {
+                if (written.count(std::get<0>(l))) throw;
+                out.attributes[std::string("unavailable.") + std::get<0>(l)] = "SAI getter failed, status " + std::to_string(e.status);
+            }
+        }
     }
     if (kind == "acl_group") {
         out.attributes["type"] = std::to_string(read(kind, k, SAI_ACL_TABLE_GROUP_ATTR_TYPE).value.s32);
@@ -501,7 +594,7 @@ std::vector<sai_attribute_t> prepare(uint64_t sw, const std::string& kind, const
     std::set<std::string> special;
     if (kind == "neighbor") special = {"router_interface", "ip"};
     if (kind == "route") special = {"virtual_router", "prefix"};
-    if (kind == "acl_table") special = {"family"};
+    if (kind == "acl_table") special = {"family", "bind_point", "actions"};
     if (kind == "acl_entry") special = {"src", "dst", "protocol", "src_mac", "l4_dst_port"};
     if (kind == "port") special = {"egress_mirror_sessions"};
     std::vector<sai_attribute_t> attrs;
@@ -521,7 +614,9 @@ std::vector<sai_attribute_t> prepare(uint64_t sw, const std::string& kind, const
             else if (kv.first == "src_mac") { uint8_t bytes[6]; mac(kv.second, bytes); }
             else if (kv.first == "l4_dst_port") number(kv.second, 65535);
             else if (kv.first == "egress_mirror_sessions") parse_oidlist(kv.second);
-            else if (kv.first == "family" && kv.second != "ipv4" && kv.second != "ipv6" && kv.second != "mac") invalid("family must be ipv4/ipv6/mac");
+            else if (kv.first == "family" && kv.second != "ipv4" && kv.second != "ipv6" && kv.second != "mac" && kv.second != "ip_protocol") invalid("family must be ipv4/ipv6/mac/ip_protocol");
+            else if (kv.first == "bind_point") { if (symbollist(bind_points, kv.second, "bind point").size() != 1) invalid("bind_point takes exactly one of port/switch"); }
+            else if (kv.first == "actions") symbollist(action_types, kv.second, "ACL action type");
         } else invalid("unknown attribute for " + kind + ": " + kv.first);
     }
     if (creating) {
@@ -530,7 +625,10 @@ std::vector<sai_attribute_t> prepare(uint64_t sw, const std::string& kind, const
         if (kind == "route" && (!input.count("virtual_router") || !input.count("prefix"))) invalid("route requires virtual_router and prefix");
         if (kind == "acl_table" && !input.count("family")) invalid("acl_table requires family");
         if (kind == "router_interface" && input.count("port") + input.count("vlan") != 1) invalid("router_interface requires exactly one port or vlan");
+        if (kind == "acl_entry" && !input.count("action") && !input.count("tam_int")) invalid("acl_entry requires action, tam_int or both");
     }
+    if (kind == "acl_table" && creating && input.at("family") == "ip_protocol" && (input.count("src_mac_enabled") || input.count("l4_dst_port_enabled")))
+        invalid("ip_protocol family matches the IPv4 protocol only");
     if (kind == "acl_table" && creating && input.at("family") == "mac") {
         if (input.count("src_mac_enabled") && !boolean(input.at("src_mac_enabled"))) invalid("MAC family requires src_mac_enabled=true");
         if (input.count("l4_dst_port_enabled") && boolean(input.at("l4_dst_port_enabled"))) invalid("MAC family does not support TCP port matching");
@@ -563,6 +661,8 @@ std::vector<sai_attribute_t> prepare(uint64_t sw, const std::string& kind, const
         if (kind == "acl_table") {
             if (input.at("family") == "mac") {
                 if (!input.count("src_mac_enabled")) addbool(SAI_ACL_TABLE_ATTR_FIELD_SRC_MAC, true);
+            } else if (input.at("family") == "ip_protocol") {
+                addbool(SAI_ACL_TABLE_ATTR_FIELD_IP_PROTOCOL, true);
             } else {
                 bool v4 = input.at("family") == "ipv4";
                 addbool(v4 ? SAI_ACL_TABLE_ATTR_FIELD_SRC_IP : SAI_ACL_TABLE_ATTR_FIELD_SRC_IPV6, true);
@@ -696,14 +796,16 @@ void create(sai_tui::Object& out, uint64_t sw, const std::string& kind, const At
     if (kind == "neighbor") k = key(sw, kind, input.at("router_interface") + "@" + input.at("ip"));
     if (kind == "route") k = key(sw, kind, input.at("virtual_router") + "@" + input.at("prefix"));
     // Lists must stay alive until create returns (SAI does not retain caller memory).
-    int32_t bind = SAI_ACL_BIND_POINT_TYPE_PORT;
-    int32_t action = SAI_ACL_ACTION_TYPE_PACKET_ACTION;
+    std::vector<int32_t> bind = {SAI_ACL_BIND_POINT_TYPE_PORT};
+    std::vector<int32_t> action = {SAI_ACL_ACTION_TYPE_PACKET_ACTION};
+    if (kind == "acl_table" && input.count("bind_point")) bind = symbollist(bind_points, input.at("bind_point"), "bind point");
+    if (kind == "acl_table" && input.count("actions")) action = symbollist(action_types, input.at("actions"), "ACL action type");
     if (kind == "acl_table" || kind == "acl_group") {
         sai_attribute_t a{}; a.id = kind == "acl_table" ? sai_attr_id_t(SAI_ACL_TABLE_ATTR_ACL_BIND_POINT_TYPE_LIST) : sai_attr_id_t(SAI_ACL_TABLE_GROUP_ATTR_ACL_BIND_POINT_TYPE_LIST);
-        a.value.s32list.count = 1; a.value.s32list.list = &bind; attrs.push_back(a);
+        a.value.s32list.count = bind.size(); a.value.s32list.list = bind.data(); attrs.push_back(a);
     }
     if (kind == "acl_table") {
-        sai_attribute_t a{}; a.id = SAI_ACL_TABLE_ATTR_ACL_ACTION_TYPE_LIST; a.value.s32list.count = 1; a.value.s32list.list = &action; attrs.push_back(a);
+        sai_attribute_t a{}; a.id = SAI_ACL_TABLE_ATTR_ACL_ACTION_TYPE_LIST; a.value.s32list.count = action.size(); a.value.s32list.list = action.data(); attrs.push_back(a);
     }
     check(rawcreate(sw, kind, k, attrs), "create " + kind + " failed; no implicit retry");
     if (kind != "route" && kind != "neighbor") k.text = hex(k.id);

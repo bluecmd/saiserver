@@ -191,8 +191,10 @@ field help in either frontend. `get` can show additional read-only attributes.
 | `next_hop` | Required `router_interface`, IPv4/IPv6 `ip` | Immutable; replace explicitly |
 | `neighbor` | Required `router_interface`, IPv4/IPv6 `ip`, `mac` | `mac` |
 | `route` | Required `virtual_router`, IPv4/IPv6 CIDR `prefix`, `next_hop`; optional `action` forward/drop | `next_hop`, `action` |
-| `acl_table` | Required `stage` ingress/egress, `family` ipv4/ipv6/mac; optional `src_mac_enabled`, `l4_dst_port_enabled` | Immutable; port bind-point, bounded IP/protocol/MAC/TCP matching |
-| `acl_entry` | Required `table`, `priority` u32, `action` permit/deny; optional `src`/`dst`, `protocol`, `enable`, exact `src_mac`, `l4_dst_port` (TCP protocol=6) | Non-table fields writable, subject to table enablement and hardware support |
+| `acl_table` | Required `stage` ingress/egress, `family` ipv4/ipv6/mac/ip_protocol; optional `src_mac_enabled`, `l4_dst_port_enabled`, `bind_point` port/switch, `actions` packet_action/tam_int list | Immutable; bounded IP/protocol/MAC/TCP matching |
+| `acl_entry` | Required `table`, `priority` u32, and `action` permit/deny and/or `tam_int` TAM INT OID; optional `src`/`dst`, `protocol`, `enable`, exact `src_mac`, `l4_dst_port` (TCP protocol=6) | Non-table fields writable, subject to table enablement and hardware support |
+| `tam_report` | Optional `type` (SAI report type, e.g. vendor_extn/ipfix/proto); never defaulted | Immutable |
+| `tam_int` | Optional `type`, `device_id`, `int_presence_type`, `int_presence_l3_protocol`, `inline`, `report`, `extensions_report` (Broadcom private ID 0x20000000); never defaulted, so the SAI decides what is mandatory | Immutable |
 | `acl_group` | Required `stage` ingress/egress | Immutable; port bind-point parallel group |
 | `acl_group_member` | Required `group`, `table`, `priority` u32 | Immutable; replace explicitly |
 | `fdb` | Read-only | Inspect bridge-port/MAC/VLAN/type; no write support |
@@ -208,6 +210,8 @@ $SAI --command 'get port 0x1000000000001'
 $SAI --command 'get route 0x3000000000001@2001:db8:1::/64'
 $SAI --command 'counters 0x1000000000001' --samples 10 --interval-ms 1000
 $SAI --command 'create vlan vlan_id=100' --yes
+# Append the request and every RPC result (with SAI status) as one JSON line:
+$SAI --command 'create tam_report type=vendor_extn' --yes --transcript run.jsonl
 # Without --yes the following exits nonzero BEFORE opening a socket:
 $SAI --command 'set port 0x1000000000001 admin=false'
 ```
@@ -216,6 +220,9 @@ Examples use illustrative OIDs; discover and substitute real keys. Endpoint
 flags apply to each invocation (the default is used if omitted). `--snapshot`
 and `--command` are mutually exclusive. `--samples` 1..10000 applies only to
 `counters`; `--interval-ms` 100..60000 controls read-only counter sampling.
+`--transcript FILE` (with `--command` or `--snapshot`) appends each printed
+record, with its endpoint and time, as one JSON line; it is flushed before the
+result is printed, and a transcript that cannot be written fails the command.
 
 Stdout is JSON (one formatted document for snapshot/commands, JSON Lines for
 counter sampling). Errors from validation, RPCs, or verification produce a

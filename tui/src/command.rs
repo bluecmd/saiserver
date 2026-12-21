@@ -58,6 +58,8 @@ pub enum Value {
     Oid(&'static [&'static str], bool),
     OidList(&'static [&'static str]),
     Enum(&'static [&'static str]),
+    /// Comma-separated, nonempty, no duplicates; order kept.
+    EnumList(&'static [&'static str]),
     Ip,
     Ipv4,
     Cidr,
@@ -100,6 +102,8 @@ pub const KINDS: &[&str] = &[
     "acl_entry",
     "acl_group",
     "acl_group_member",
+    "tam_report",
+    "tam_int",
     "fdb",
     "switch",
 ];
@@ -329,11 +333,14 @@ pub fn fields(kind: &str) -> &'static [Field] {
             ),
             f!(
                 "family",
-                Enum(&["ipv4", "ipv6", "mac"]),
+                Enum(&["ipv4", "ipv6", "mac", "ip_protocol"]),
                 true,
                 false,
-                "ipv4/ipv6 or family-independent mac matching (including non-IP); create-only"
+                "ipv4/ipv6, family-independent mac matching (including non-IP), or ip_protocol (IPv4 protocol only); create-only"
             ),
+            f!("bind_point", Enum(&["port", "switch"]), false, false, "port (default) or switch; create-only"),
+            f!("actions", EnumList(&["packet_action", "tam_int"]), false, false,
+                "comma-separated ACL action types, default packet_action; tam_int allows entry tam_int; create-only"),
         ],
         "acl_entry" => &[
             f!("src_mac", Mac, false, true, "exact source-MAC match; requires table field enabled"),
@@ -355,10 +362,12 @@ pub fn fields(kind: &str) -> &'static [Field] {
             f!(
                 "action",
                 Enum(&["permit", "deny"]),
+                false,
                 true,
-                true,
-                "permit or deny"
+                "permit or deny; create needs action, tam_int or both"
             ),
+            f!("tam_int", Oid(&["tam_int"], false), false, true,
+                "TAM INT OID (ACL action TAM_INT_OBJECT); the table needs actions including tam_int"),
             f!(
                 "src",
                 Cidr,
@@ -417,6 +426,28 @@ pub fn fields(kind: &str) -> &'static [Field] {
                 false,
                 "unsigned 32-bit priority; create-only"
             ),
+        ],
+        // No TAM field is required: the SAI's mandatory-attribute status is the
+        // observation, so omitted fields are sent omitted, not defaulted.
+        "tam_report" => &[f!(
+            "type",
+            Enum(&["sflow", "ipfix", "proto", "thrift", "json", "p4_extn", "histogram", "vendor_extn", "genetlink"]),
+            false,
+            false,
+            "SAI_TAM_REPORT_ATTR_TYPE; SAI-mandatory; create-only"
+        )],
+        "tam_int" => &[
+            f!("type", Enum(&["ioam", "ifa1", "ifa2", "p4_int_1", "p4_int_2", "direct_export", "ifa1_tailstamp"]),
+                false, false, "SAI_TAM_INT_ATTR_TYPE; create-only"),
+            f!("device_id", Number(0, u32::MAX as u64), false, false, "SAI_TAM_INT_ATTR_DEVICE_ID; create-only"),
+            f!("int_presence_type", Enum(&["undefined", "pb", "l3_protocol", "dscp", "eth_type"]), false, false,
+                "SAI_TAM_INT_ATTR_INT_PRESENCE_TYPE; create-only"),
+            f!("int_presence_l3_protocol", Number(0, 255), false, false,
+                "SAI_TAM_INT_ATTR_INT_PRESENCE_L3_PROTOCOL; create-only"),
+            f!("inline", Bool, false, false, "SAI_TAM_INT_ATTR_INLINE; create-only"),
+            f!("report", Oid(&["tam_report"], false), false, false, "SAI_TAM_INT_ATTR_REPORT_ID; create-only"),
+            f!("extensions_report", Oid(&["tam_report"], false), false, false,
+                "Broadcom SAI_TAM_INT_ATTR_EXTENSIONS_REPORT_ID (0x20000000), sent by ID; create-only"),
         ],
         _ => &[],
     }
@@ -569,6 +600,19 @@ pub(crate) fn value(rule: Value, raw: &str) -> Result<String, String> {
         }
         Enum(options) if options.contains(&raw) => Ok(raw.into()),
         Enum(options) => Err(format!("expected {}", options.join("/"))),
+        EnumList(options) => {
+            let mut list: Vec<&str> = Vec::new();
+            for item in raw.split(',') {
+                if !options.contains(&item) {
+                    return Err(format!("expected comma-separated {}", options.join("/")));
+                }
+                if list.contains(&item) {
+                    return Err(format!("duplicate {item}"));
+                }
+                list.push(item);
+            }
+            Ok(list.join(","))
+        }
         Ip => raw
             .parse::<IpAddr>()
             .map(|ip| ip.to_string())
@@ -680,6 +724,15 @@ pub fn parse(input: &str) -> Result<Command, String> {
         {
             return Err("router_interface: specify exactly one of port or vlan".into());
         }
+        if kind == "acl_entry" && !attrs.contains_key("action") && !attrs.contains_key("tam_int") {
+            return Err("acl_entry: create needs action, tam_int or both".into());
+        }
+        if kind == "acl_table"
+            && attrs.get("family").is_some_and(|f| f == "ip_protocol")
+            && (attrs.contains_key("src_mac_enabled") || attrs.contains_key("l4_dst_port_enabled"))
+        {
+            return Err("ip_protocol table matches the IPv4 protocol only".into());
+        }
     } else if attrs.is_empty() {
         return Err("set requires at least one writable field".into());
     }
@@ -789,6 +842,73 @@ mod tests {
         ] {
             assert!(parse(bad).is_err(), "{bad}");
         }
+    }
+    // The objects of a Broadcom IFA2 TAM INT setup: the attribute map sent
+    // over tui_create, field for field.
+    #[test]
+    fn tam_int_report_and_acl_tam_action_requests() {
+        let attrs = |s: &str| match parse(s).unwrap() {
+            Command::Create { attrs, .. } => attrs,
+            other => panic!("{other:?}"),
+        };
+        let expect = |pairs: &[(&str, &str)]| -> Attrs {
+            pairs
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect()
+        };
+        assert_eq!(
+            attrs("create tam_report type=vendor_extn"),
+            expect(&[("type", "vendor_extn")])
+        );
+        assert_eq!(
+            attrs("create tam_int type=ifa2 device_id=34 int_presence_type=l3_protocol int_presence_l3_protocol=253 inline=false report=7 extensions_report=0x7"),
+            expect(&[("type", "ifa2"), ("device_id", "34"), ("int_presence_type", "l3_protocol"),
+                ("int_presence_l3_protocol", "253"), ("inline", "false"), ("report", "0x7"), ("extensions_report", "0x7")])
+        );
+        // Negative control: INLINE omitted stays omitted, so the SAI's status is what the transcript shows.
+        assert_eq!(
+            attrs("create tam_int type=ifa2 device_id=34 int_presence_type=l3_protocol int_presence_l3_protocol=253 report=7 extensions_report=7"),
+            expect(&[("type", "ifa2"), ("device_id", "34"), ("int_presence_type", "l3_protocol"),
+                ("int_presence_l3_protocol", "253"), ("report", "0x7"), ("extensions_report", "0x7")])
+        );
+        assert_eq!(
+            attrs("create acl_table stage=ingress family=ip_protocol bind_point=switch actions=tam_int"),
+            expect(&[("stage", "ingress"), ("family", "ip_protocol"), ("bind_point", "switch"), ("actions", "tam_int")])
+        );
+        assert_eq!(
+            attrs("create acl_table stage=ingress family=ipv4 actions=tam_int,packet_action")
+                ["actions"],
+            "tam_int,packet_action"
+        );
+        assert_eq!(
+            attrs("create acl_entry table=8 priority=100 enable=true protocol=253 tam_int=9"),
+            expect(&[
+                ("table", "0x8"),
+                ("priority", "100"),
+                ("enable", "true"),
+                ("protocol", "253"),
+                ("tam_int", "0x9")
+            ])
+        );
+        for bad in [
+            "create tam_report type=VENDOR_EXTN",
+            "create tam_int type=ifa3",
+            "create tam_int int_presence_l3_protocol=256",
+            "create tam_int report=0",
+            "set tam_int 1 device_id=35",
+            "set tam_report 1 type=ipfix",
+            "create acl_table stage=ingress family=ip_protocol bind_point=lag",
+            "create acl_table stage=ingress family=ip_protocol actions=tam_int,tam_int",
+            "create acl_table stage=ingress family=ip_protocol actions=",
+            "create acl_table stage=ingress family=ip_protocol l4_dst_port_enabled=true",
+            "set acl_table 1 actions=tam_int",
+            "create acl_entry table=8 priority=100 protocol=253",
+            "create acl_entry table=8 priority=100 tam_int=0",
+        ] {
+            assert!(parse(bad).is_err(), "{bad}");
+        }
+        assert!(parse("set acl_entry 1 tam_int=9").is_ok());
     }
     #[test]
     fn valid_contract_kinds() {

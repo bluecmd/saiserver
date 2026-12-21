@@ -51,6 +51,12 @@ impl SaiTuiSyncHandler for Handler {
         attrs: BTreeMap<String, String>,
     ) -> thrift::Result<Object> {
         self.record("create");
+        // Stands in for a SAI refusal so the transcript test sees a status; not a libsai model.
+        if kind == "tam_int" && !attrs.contains_key("inline") {
+            return Err(
+                RpcError::new(-14, "create tam_int failed; no implicit retry".to_owned()).into(),
+            );
+        }
         Ok(Object::new(kind, "0x2".to_owned(), attrs))
     }
     fn handle_tui_set(
@@ -208,6 +214,45 @@ fn batch_server_failure_preserves_status_and_partial_readback_nonzero() {
     assert_eq!(v["result"]["readback"]["ok"], true);
     h.join().unwrap();
     assert_eq!(*log.lock().unwrap(), ["snapshot", "set", "get", "snapshot"]);
+}
+#[test]
+fn transcript_appends_every_request_with_its_sai_status() {
+    let path =
+        std::path::PathBuf::from(std::env::var("TEST_TMPDIR").unwrap()).join("transcript.jsonl");
+    let file = path.to_str().unwrap();
+    let (addr, log, h) = server(5);
+    let refused = "create tam_int type=ifa2 device_id=34 int_presence_type=l3_protocol int_presence_l3_protocol=253 report=2 extensions_report=2";
+    let o = invoke(addr, &["--command", refused, "--yes", "--transcript", file]);
+    assert!(!o.status.success());
+    let o = invoke(addr, &["--command", "get vlan 255", "--transcript", file]);
+    assert!(!o.status.success());
+    let o = invoke(addr, &["--snapshot", "--transcript", file]);
+    assert!(o.status.success());
+    h.join().unwrap();
+    assert_eq!(
+        *log.lock().unwrap(),
+        ["snapshot", "create", "snapshot", "get", "snapshot"]
+    );
+    let lines: Vec<Value> = std::fs::read_to_string(&path)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(lines.len(), 3);
+    assert!(lines
+        .iter()
+        .all(|l| l["endpoint"] == addr.to_string() && l["unix_seconds"].is_f64()));
+    assert_eq!(lines[0]["record"]["command"], refused);
+    assert_eq!(lines[0]["record"]["ok"], false);
+    assert_eq!(
+        lines[0]["record"]["result"]["mutation"]["error"]["status"],
+        -14
+    );
+    assert_eq!(lines[1]["record"]["result"]["error"]["status"], -7);
+    assert_eq!(lines[2]["record"]["ok"], true);
+    let o = invoke(addr, &["--transcript", file]);
+    assert!(!o.status.success());
+    assert_eq!(std::fs::read_to_string(&path).unwrap().lines().count(), 3);
 }
 #[test]
 fn batch_getter_error_is_nonzero() {

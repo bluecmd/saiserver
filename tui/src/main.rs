@@ -7,8 +7,10 @@ use sai_tui::{
 };
 use serde_json::json;
 use std::{
+    fs::OpenOptions,
     io::{self, Write},
     net::SocketAddr,
+    path::{Path, PathBuf},
     process::ExitCode,
     thread,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -40,6 +42,9 @@ struct Args {
     /// UI counter polling and batch sampling interval; actual elapsed time drives rates.
     #[arg(long,default_value_t=1000,value_parser=clap::value_parser!(u64).range(100..=60000))]
     interval_ms: u64,
+    /// Append each batch result (request, every RPC outcome and SAI status) as one JSON line.
+    #[arg(long)]
+    transcript: Option<PathBuf>,
 }
 fn emit(value: &serde_json::Value, pretty: bool) -> io::Result<()> {
     let mut out = io::stdout().lock();
@@ -51,7 +56,31 @@ fn emit(value: &serde_json::Value, pretty: bool) -> io::Result<()> {
     writeln!(out)?;
     out.flush()
 }
+/// One JSON line per request, appended and flushed before the command reports
+/// its result. A transcript that cannot be written fails the command.
+fn transcribe(
+    path: Option<&Path>,
+    endpoint: SocketAddr,
+    record: &serde_json::Value,
+) -> io::Result<()> {
+    let Some(path) = path else { return Ok(()) };
+    let timestamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(io::Error::other)?
+        .as_secs_f64();
+    let mut line = serde_json::to_vec(
+        &json!({"unix_seconds":timestamp,"endpoint":endpoint.to_string(),"record":record}),
+    )?;
+    line.push(b'\n');
+    let mut file = OpenOptions::new().create(true).append(true).open(path)?;
+    file.write_all(&line)?;
+    file.sync_data()
+}
 fn run(args: Args) -> Result<bool, Box<dyn std::error::Error>> {
+    if args.transcript.is_some() && args.command.is_none() && !args.snapshot {
+        return Err(io::Error::other("--transcript applies to --command and --snapshot").into());
+    }
+    let transcript = args.transcript.as_deref();
     let mut client = Client {
         endpoint: args.endpoint,
         timeout: Duration::from_millis(args.timeout_ms),
@@ -69,17 +98,15 @@ fn run(args: Args) -> Result<bool, Box<dyn std::error::Error>> {
                 match client.counters(key) {
                     Ok(counters) => {
                         let sample = rates.sample(Instant::now(), &counters);
-                        emit(
-                            &json!({"ok":true,"key":key,"sample":index+1,"unix_seconds":timestamp,"counters":counters,"rates":sample}),
-                            false,
-                        )?;
+                        let record = json!({"ok":true,"key":key,"sample":index+1,"unix_seconds":timestamp,"counters":counters,"rates":sample});
+                        transcribe(transcript, args.endpoint, &record)?;
+                        emit(&record, false)?;
                     }
                     Err(error) => {
                         let sample = rates.disconnected(&error.to_string());
-                        emit(
-                            &json!({"ok":false,"key":key,"sample":index+1,"error":error,"rates":sample}),
-                            false,
-                        )?;
+                        let record = json!({"ok":false,"key":key,"sample":index+1,"error":error,"rates":sample});
+                        transcribe(transcript, args.endpoint, &record)?;
+                        emit(&record, false)?;
                         return Ok(false);
                     }
                 }
@@ -96,10 +123,9 @@ fn run(args: Args) -> Result<bool, Box<dyn std::error::Error>> {
             eprintln!("Explicit --yes approval: {command:?}. Sending once; failures can have partial effects.");
         }
         let result = client::execute(&mut client, &command, approval);
-        emit(
-            &json!({"ok":result.ok,"command":text,"result":result.value}),
-            true,
-        )?;
+        let record = json!({"ok":result.ok,"command":text,"result":result.value});
+        transcribe(transcript, args.endpoint, &record)?;
+        emit(&record, true)?;
         return Ok(result.ok);
     }
     if args.samples != 1 {
@@ -108,14 +134,15 @@ fn run(args: Args) -> Result<bool, Box<dyn std::error::Error>> {
     if args.snapshot {
         match client.snapshot() {
             Ok(inventory) => {
-                emit(
-                    &json!({"ok":true,"inventory":client::inventory_json(&inventory)}),
-                    true,
-                )?;
+                let record = json!({"ok":true,"inventory":client::inventory_json(&inventory)});
+                transcribe(transcript, args.endpoint, &record)?;
+                emit(&record, true)?;
                 Ok(true)
             }
             Err(error) => {
-                emit(&json!({"ok":false,"error":error}), true)?;
+                let record = json!({"ok":false,"error":error});
+                transcribe(transcript, args.endpoint, &record)?;
+                emit(&record, true)?;
                 Ok(false)
             }
         }

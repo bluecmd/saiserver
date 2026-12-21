@@ -44,10 +44,18 @@ allowed. Create-only SAI fields cannot be changed via set; explain replacement.
 | next_hop | `router_interface`, `ip` (IP next hop; immutable) |
 | neighbor | `router_interface`, `ip`, `mac`; MAC writable |
 | route | `virtual_router`, `prefix`, `next_hop`, optional `action` (`forward`/`drop`); next_hop/action writable |
-| acl_table | `stage` (`ingress`/`egress`), `family` (`ipv4`/`ipv6`); port bind-point, supports src/dst IP and IP protocol matching |
-| acl_entry | `table`, `priority` (u32), `action` (`permit`/`deny`), optional `src`, `dst` CIDRs and `protocol` (u8); enable; action/priority/enable writable; field matches if supported |
+| acl_table | `stage` (`ingress`/`egress`), `family` (`ipv4`/`ipv6`/`mac`/`ip_protocol`); optional `bind_point` (`port` default, or `switch`) and `actions` (comma-separated `packet_action`/`tam_int`, default `packet_action`), both create-only and read back; `ip_protocol` matches only the IPv4 protocol |
+| acl_entry | `table`, `priority` (u32), `action` (`permit`/`deny`) and/or `tam_int` (TAM INT OID, `SAI_ACL_ENTRY_ATTR_ACTION_TAM_INT_OBJECT`), optional `src`, `dst` CIDRs and `protocol` (u8); enable; action/tam_int/priority/enable writable; field matches if supported |
+| tam_report | `type` (`sflow`/`ipfix`/`proto`/`thrift`/`json`/`p4_extn`/`histogram`/`vendor_extn`/`genetlink`); create-only |
+| tam_int | `type` (`ioam`/`ifa1`/`ifa2`/`p4_int_1`/`p4_int_2`/`direct_export`/`ifa1_tailstamp`), `device_id` (u32), `int_presence_type` (`undefined`/`pb`/`l3_protocol`/`dscp`/`eth_type`), `int_presence_l3_protocol` (u8), `inline` (bool), `report` (`SAI_TAM_INT_ATTR_REPORT_ID`) and `extensions_report` (Broadcom `SAI_TAM_INT_ATTR_EXTENSIONS_REPORT_ID`, sent by its ID `0x20000000`), both TAM report OIDs; all create-only |
 | acl_group | `stage` (`ingress`/`egress`), port bind-point, parallel group |
 | acl_group_member | `group`, `table`, `priority` |
+
+TAM fields are never required or defaulted by the server: an omitted field is
+not sent, so a missing mandatory attribute comes back as the SAI's own status.
+TAM getters, and an ACL entry's `tam_int` getter, may be unimplemented by an
+SDK. A field written by the current mutation must still read back; otherwise a
+failing getter is reported as `unavailable.<name>` with its status.
 
 Port ACL binding uses group OID where hardware requires a group, or table OID
 where supported. Detached binding = `0x0`.
