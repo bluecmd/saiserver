@@ -285,7 +285,8 @@ pub fn validate_references(cmd: &Command, inventory: &Inventory) -> Result<Vec<S
             if let Some(family) = family {
                 for name in ["src", "dst"] {
                     if attrs.get(name).is_some_and(|cidr| {
-                        family == "mac" || cidr.contains(':') != (family == "ipv6")
+                        matches!(family.as_str(), "mac" | "ip_protocol")
+                            || cidr.contains(':') != (family == "ipv6")
                     }) {
                         return Err(format!("acl_entry.{name} must match table {family}"));
                     }

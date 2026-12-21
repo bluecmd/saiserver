@@ -20,6 +20,7 @@ struct Record {
     std::string kind;
     std::map<sai_attr_id_t, sai_attribute_value_t> values;
     std::map<sai_attr_id_t, std::vector<sai_object_id_t>> lists;
+    std::map<sai_attr_id_t, std::vector<int32_t>> s32lists;
 };
 std::map<sai_object_id_t, Record> records;
 std::map<sai_object_id_t, Record> deleted;
@@ -53,11 +54,9 @@ std::string rk(const sai_route_entry_t* e) {
 }
 void store(Record& r, uint32_t n, const sai_attribute_t* a) {
     for (unsigned i = 0; i < n; ++i) {
-        if (r.kind == "acl_table" && a[i].id == SAI_ACL_TABLE_ATTR_ACL_BIND_POINT_TYPE_LIST) {
-            assert(a[i].value.s32list.count == 1 && a[i].value.s32list.list[0] == SAI_ACL_BIND_POINT_TYPE_PORT); continue;
-        }
-        if (r.kind == "acl_table" && a[i].id == SAI_ACL_TABLE_ATTR_ACL_ACTION_TYPE_LIST) {
-            assert(a[i].value.s32list.count == 1 && a[i].value.s32list.list[0] == SAI_ACL_ACTION_TYPE_PACKET_ACTION); continue;
+        if (r.kind == "acl_table" && (a[i].id == SAI_ACL_TABLE_ATTR_ACL_BIND_POINT_TYPE_LIST || a[i].id == SAI_ACL_TABLE_ATTR_ACL_ACTION_TYPE_LIST)) {
+            const auto& list = a[i].value.s32list;
+            r.s32lists[a[i].id] = std::vector<int32_t>(list.list, list.list + list.count); continue;
         }
         if (r.kind == "acl_group" && a[i].id == SAI_ACL_TABLE_GROUP_ATTR_ACL_BIND_POINT_TYPE_LIST) {
             assert(a[i].value.s32list.count == 1 && a[i].value.s32list.list[0] == SAI_ACL_BIND_POINT_TYPE_PORT); continue;
@@ -84,6 +83,12 @@ sai_status_t create(const char* kind, sai_object_id_t* id, uint32_t n, const sai
 sai_status_t read(Record& r, uint32_t n, sai_attribute_t* a) {
     ++gets; assert(n == 1);
     if (a->id == failget && (failget_kind.empty() || failget_kind == r.kind)) return failget_status;
+    if (r.s32lists.count(a->id)) {
+        auto& v = r.s32lists.at(a->id); auto cap = a->value.s32list.count; a->value.s32list.count = v.size();
+        if (cap < v.size()) return SAI_STATUS_BUFFER_OVERFLOW;
+        std::memcpy(a->value.s32list.list, v.data(), v.size() * sizeof(int32_t));
+        return SAI_STATUS_SUCCESS;
+    }
     if (r.lists.count(a->id)) {
         auto& v = r.lists.at(a->id); auto cap = a->value.objlist.count; a->value.objlist.count = v.size();
         if (cap < v.size()) return size_query_success && cap == 0 ? SAI_STATUS_SUCCESS : SAI_STATUS_BUFFER_OVERFLOW;
@@ -139,9 +144,15 @@ sai_status_t removeoid(sai_object_id_t id) {
     }
     return SAI_STATUS_SUCCESS;
 }
-#define CREATOR(NAME) sai_status_t create_##NAME(sai_object_id_t* id, sai_object_id_t sw, uint32_t n, const sai_attribute_t* a) { assert(sw == 1); return create(#NAME, id, n, a); }
+sai_status_t tam_int_create_status = SAI_STATUS_SUCCESS;
+std::map<std::string, std::set<sai_attr_id_t>> sent; // Attribute IDs of each kind's last create call, refused or not.
+#define CREATOR(NAME) sai_status_t create_##NAME(sai_object_id_t* id, sai_object_id_t sw, uint32_t n, const sai_attribute_t* a) { assert(sw == 1); \
+    sent[#NAME].clear(); for (uint32_t i = 0; i < n; ++i) sent[#NAME].insert(a[i].id); \
+    if (std::string(#NAME) == "tam_int" && tam_int_create_status != SAI_STATUS_SUCCESS) { ++mutations; return tam_int_create_status; } \
+    return create(#NAME, id, n, a); }
 CREATOR(port) CREATOR(vlan) CREATOR(vlan_member) CREATOR(bridge_port) CREATOR(virtual_router)
 CREATOR(mirror_session) CREATOR(router_interface) CREATOR(next_hop) CREATOR(acl_table) CREATOR(acl_entry) CREATOR(acl_group) CREATOR(acl_group_member)
+CREATOR(tam_report) CREATOR(tam_int)
 #undef CREATOR
 sai_status_t cn(const sai_neighbor_entry_t* e, uint32_t n, const sai_attribute_t* a) {
     ++mutations; assert(e->switch_id == 1); auto k = nk(e);
@@ -174,7 +185,7 @@ sai_status_t stats(sai_object_id_t id, uint32_t n, const sai_stat_id_t* stat, ui
 sai_port_api_t ports{}; sai_vlan_api_t vlans{}; sai_bridge_api_t bridges{};
 sai_virtual_router_api_t vrs{}; sai_router_interface_api_t rifs{}; sai_next_hop_api_t nhs{};
 sai_neighbor_api_t neighbors{}; sai_route_api_t routes{}; sai_acl_api_t acls{};
-sai_switch_api_t switches{}; sai_fdb_api_t fdb{}; sai_mirror_api_t mirrors{};
+sai_switch_api_t switches{}; sai_fdb_api_t fdb{}; sai_mirror_api_t mirrors{}; sai_tam_api_t tams{};
 void init() {
 #define BIND(TABLE, NAME, CREATE) TABLE.create_##NAME = CREATE; TABLE.remove_##NAME = removeoid; TABLE.set_##NAME##_attribute = setoid; TABLE.get_##NAME##_attribute = getoid
     BIND(mirrors, mirror_session, create_mirror_session);
@@ -183,6 +194,7 @@ void init() {
     BIND(vrs, virtual_router, create_virtual_router); BIND(rifs, router_interface, create_router_interface);
     BIND(nhs, next_hop, create_next_hop); BIND(acls, acl_table, create_acl_table); BIND(acls, acl_entry, create_acl_entry);
     BIND(acls, acl_table_group, create_acl_group); BIND(acls, acl_table_group_member, create_acl_group_member);
+    BIND(tams, tam_report, create_tam_report); BIND(tams, tam_int, create_tam_int);
 #undef BIND
     switches.get_switch_attribute = getoid; ports.get_port_stats = stats;
     neighbors.create_neighbor_entry = cn; neighbors.get_neighbor_entry_attribute = gn; neighbors.set_neighbor_entry_attribute = sn; neighbors.remove_neighbor_entry = rn;
@@ -580,6 +592,91 @@ void preset_acls() {
     for (const char* name : {"src", "dst", "protocol", "src_mac", "l4_dst_port"}) assert(!deny.attributes.count(name));
     for (const auto& x : {deny, at, am, allow}) tui_rpc::remove(1, x.kind, x.key);
 }
+// The objects of a Broadcom IFA2 TAM INT setup: the exact SAI attributes
+// sent, and what is refused before any SAI call.
+void tam() {
+    sai_tui::Object o;
+    auto badcreate = [&](const std::string& kind, const Attrs& a) {
+        auto before = queries;
+        error([&] { tui_rpc::create(o, 1, kind, a); }, SAI_STATUS_INVALID_PARAMETER);
+        assert(queries == before);
+    };
+    badcreate("tam_report", {{"type", "VENDOR_EXTN"}});
+    badcreate("tam_report", {{"type", "vendor_extn"}, {"unknown", "1"}});
+    badcreate("tam_int", {{"type", "ifa3"}});
+    badcreate("tam_int", {{"int_presence_l3_protocol", "256"}});
+    badcreate("tam_int", {{"inline", "0"}});
+    badcreate("tam_int", {{"report", "0"}});
+    badcreate("acl_table", {{"stage", "ingress"}, {"family", "ip_protocol"}, {"bind_point", "port,switch"}});
+    badcreate("acl_table", {{"stage", "ingress"}, {"family", "ip_protocol"}, {"actions", "tam_int,tam_int"}});
+    badcreate("acl_table", {{"stage", "ingress"}, {"family", "ip_protocol"}, {"actions", "mirror"}});
+    badcreate("acl_table", {{"stage", "ingress"}, {"family", "ip_protocol"}, {"l4_dst_port_enabled", "true"}});
+    badcreate("acl_entry", {{"table", "10"}, {"priority", "100"}});
+    badcreate("acl_entry", {{"table", "10"}, {"priority", "100"}, {"tam_int", "0"}});
+
+    auto report = make("tam_report", {{"type", "vendor_extn"}});
+    auto rid = std::stoull(report.key, nullptr, 16);
+    assert(sent.at("tam_report") == std::set<sai_attr_id_t>{SAI_TAM_REPORT_ATTR_TYPE} && records.at(rid).values.at(SAI_TAM_REPORT_ATTR_TYPE).s32 == SAI_TAM_REPORT_TYPE_VENDOR_EXTN);
+    assert(report.attributes.at("type") == "vendor_extn");
+    const Attrs ifa2 = {{"type", "ifa2"}, {"device_id", "34"}, {"int_presence_type", "l3_protocol"},
+        {"int_presence_l3_protocol", "253"}, {"inline", "false"}, {"report", report.key}, {"extensions_report", report.key}};
+    auto tam_int = make("tam_int", ifa2);
+    auto& v = records.at(std::stoull(tam_int.key, nullptr, 16)).values;
+    assert(sent.at("tam_int").size() == 7);
+    assert(v.at(SAI_TAM_INT_ATTR_TYPE).s32 == SAI_TAM_INT_TYPE_IFA2 && v.at(SAI_TAM_INT_ATTR_DEVICE_ID).u32 == 34);
+    assert(v.at(SAI_TAM_INT_ATTR_INT_PRESENCE_TYPE).s32 == SAI_TAM_INT_PRESENCE_TYPE_L3_PROTOCOL);
+    assert(v.at(SAI_TAM_INT_ATTR_INT_PRESENCE_L3_PROTOCOL).u8 == 253 && !v.at(SAI_TAM_INT_ATTR_INLINE).booldata);
+    assert(v.at(SAI_TAM_INT_ATTR_REPORT_ID).oid == rid && v.at(0x20000000).oid == rid);
+    for (const auto& kv : ifa2) assert(tam_int.attributes.at(kv.first) == kv.second);
+    // TAM fields are create-only through this API.
+    error([&] { tui_rpc::set(o, 1, "tam_int", tam_int.key, {{"device_id", "35"}}); }, SAI_STATUS_INVALID_PARAMETER, "immutable");
+
+    // Negative control: INLINE omitted is sent without it, neither defaulted nor
+    // pre-rejected, and the SAI's own status comes back unchanged. The fake's
+    // refusal stands in for the SAI's; it is not a model of libsai.
+    auto without = ifa2; without.erase("inline");
+    tam_int_create_status = SAI_STATUS_MANDATORY_ATTRIBUTE_MISSING; auto before = mutations;
+    error([&] { tui_rpc::create(o, 1, "tam_int", without); }, SAI_STATUS_MANDATORY_ATTRIBUTE_MISSING, "create tam_int failed");
+    assert(mutations == before + 1 && sent.at("tam_int").size() == 6 && !sent.at("tam_int").count(SAI_TAM_INT_ATTR_INLINE));
+    tam_int_create_status = SAI_STATUS_SUCCESS;
+    auto partial = make("tam_int", without);
+
+    // A written field must read back; an unwritten one that cannot be read is reported, not filled in.
+    failget = SAI_TAM_INT_ATTR_INLINE; failget_kind = "tam_int"; failget_status = SAI_STATUS_INVALID_PARAMETER;
+    auto unread = h(nextid);
+    error([&] { tui_rpc::create(o, 1, "tam_int", ifa2); }, SAI_STATUS_INVALID_PARAMETER, "READBACK FAILED");
+    tui_rpc::get(o, 1, "tam_int", partial.key);
+    assert(!o.attributes.count("inline") && o.attributes.at("unavailable.inline").find("status -5") != std::string::npos);
+    failget = UINT32_MAX; failget_kind.clear(); failget_status = SAI_STATUS_NOT_SUPPORTED;
+
+    auto table = make("acl_table", {{"stage", "ingress"}, {"family", "ip_protocol"}, {"bind_point", "switch"}, {"actions", "tam_int"}});
+    auto& t = records.at(std::stoull(table.key, nullptr, 16));
+    assert((sent.at("acl_table") == std::set<sai_attr_id_t>{SAI_ACL_TABLE_ATTR_ACL_STAGE, SAI_ACL_TABLE_ATTR_FIELD_IP_PROTOCOL,
+        SAI_ACL_TABLE_ATTR_ACL_BIND_POINT_TYPE_LIST, SAI_ACL_TABLE_ATTR_ACL_ACTION_TYPE_LIST}));
+    assert(t.values.at(SAI_ACL_TABLE_ATTR_FIELD_IP_PROTOCOL).booldata && t.values.at(SAI_ACL_TABLE_ATTR_ACL_STAGE).s32 == SAI_ACL_STAGE_INGRESS);
+    assert(t.s32lists.at(SAI_ACL_TABLE_ATTR_ACL_BIND_POINT_TYPE_LIST) == std::vector<int32_t>{SAI_ACL_BIND_POINT_TYPE_SWITCH});
+    assert(t.s32lists.at(SAI_ACL_TABLE_ATTR_ACL_ACTION_TYPE_LIST) == std::vector<int32_t>{SAI_ACL_ACTION_TYPE_TAM_INT_OBJECT});
+    assert(table.attributes.at("family") == "ip_protocol" && table.attributes.at("bind_point") == "switch" && table.attributes.at("actions") == "tam_int");
+    auto entry = make("acl_entry", {{"table", table.key}, {"priority", "100"}, {"enable", "true"}, {"protocol", "253"}, {"tam_int", tam_int.key}});
+    auto& e = records.at(std::stoull(entry.key, nullptr, 16)).values;
+    assert(e.at(SAI_ACL_ENTRY_ATTR_ACTION_TAM_INT_OBJECT).aclaction.enable);
+    assert(e.at(SAI_ACL_ENTRY_ATTR_ACTION_TAM_INT_OBJECT).aclaction.parameter.oid == std::stoull(tam_int.key, nullptr, 16));
+    assert(e.at(SAI_ACL_ENTRY_ATTR_FIELD_IP_PROTOCOL).aclfield.data.u8 == 253 && e.at(SAI_ACL_ENTRY_ATTR_FIELD_IP_PROTOCOL).aclfield.mask.u8 == 255);
+    assert((sent.at("acl_entry") == std::set<sai_attr_id_t>{SAI_ACL_ENTRY_ATTR_TABLE_ID, SAI_ACL_ENTRY_ATTR_PRIORITY,
+        SAI_ACL_ENTRY_ATTR_ADMIN_STATE, SAI_ACL_ENTRY_ATTR_FIELD_IP_PROTOCOL, SAI_ACL_ENTRY_ATTR_ACTION_TAM_INT_OBJECT}));
+    assert(entry.attributes.at("tam_int") == tam_int.key && entry.attributes.at("action") == "disabled");
+    error([&] { tui_rpc::create(o, 1, "acl_entry", {{"table", table.key}, {"priority", "1"}, {"tam_int", tam_int.key}, {"src", "192.0.2.0/24"}}); }, SAI_STATUS_NOT_SUPPORTED, "does not support src");
+    // An entry without the TAM action whose getter fails still reads; the field is marked unavailable.
+    auto plain = make("acl_entry", {{"table", table.key}, {"priority", "2"}, {"action", "deny"}});
+    failget = SAI_ACL_ENTRY_ATTR_ACTION_TAM_INT_OBJECT; failget_kind = "acl_entry"; failget_status = SAI_STATUS_FAILURE;
+    tui_rpc::get(o, 1, "acl_entry", plain.key); assert(o.attributes.at("action") == "deny" && o.attributes.count("unavailable.tam_int"));
+    error([&] { tui_rpc::set(o, 1, "acl_entry", entry.key, {{"tam_int", tam_int.key}}); }, SAI_STATUS_FAILURE, "READBACK FAILED");
+    failget = UINT32_MAX; failget_kind.clear(); failget_status = SAI_STATUS_NOT_SUPPORTED;
+
+    tui_rpc::remove(1, "tam_int", unread); // Created despite its failed readback.
+    for (const auto& obj : {plain, entry, table, partial, tam_int, report}) tui_rpc::remove(1, obj.kind, obj.key);
+    for (const auto& obj : {tam_int, report}) error([&] { tui_rpc::get(o, 1, obj.kind, obj.key); }, SAI_STATUS_ITEM_NOT_FOUND);
+}
 void failures() {
     sai_tui::Object o;
     failcreate = true;
@@ -720,11 +817,12 @@ extern "C" sai_status_t sai_api_query(sai_api_t id, void** table) {
     case SAI_API_ACL: *table = &acls; break;
     case SAI_API_SWITCH: *table = &switches; break;
     case SAI_API_FDB: *table = &fdb; break;
+    case SAI_API_TAM: *table = &tams; break;
     default: return SAI_STATUS_NOT_SUPPORTED;
     }
     return SAI_STATUS_SUCCESS;
 }
 int main() {
-    init(); validation(); crud(); preset_mirrors(); preset_acls(); failures(); inventory_counters(); wire();
-    std::cout << "PASS: bounded CRUD IPv4/IPv6/L3/ACL/MAC/TCP/ERSPAN, mirror binding/speed, strict prevalidation, hardware readback, partial failures, discovery, counter subsets, inherited binary Thrift errors\n";
+    init(); validation(); crud(); preset_mirrors(); preset_acls(); tam(); failures(); inventory_counters(); wire();
+    std::cout << "PASS: bounded CRUD IPv4/IPv6/L3/ACL/MAC/TCP/ERSPAN, mirror binding/speed, strict prevalidation, hardware readback, partial failures, discovery, counter subsets, inherited binary Thrift errors, TAM INT/report and ACL TAM action encoding\n";
 }
